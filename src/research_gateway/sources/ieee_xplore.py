@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import httpx
@@ -11,11 +12,13 @@ from research_gateway.sources.base import (
     ProviderPayloadError,
     ProviderStatus,
     ProviderTimeoutError,
+    ProviderUnavailableError,
     SourceAdapter,
     clean_int,
     clean_year,
     safe_http_error,
 )
+from research_gateway.sources.ieee_text import MAX_ARTICLE_BYTES, parse_body
 
 
 class IeeeXploreAdapter(SourceAdapter):
@@ -46,7 +49,7 @@ class IeeeXploreAdapter(SourceAdapter):
             configured=self.settings.configured,
             available=self.settings.enabled and self.settings.configured and self.settings.approved,
             credential_requirement="IEEE Xplore Metadata API key",
-            read_capabilities=["count", "search", "explore", "save"],
+            read_capabilities=["count", "search", "explore", "save", "full_text"],
             retention_policy=self.retention_policy,
             paging_notes="Official Metadata API; start_record is one-based; max page size 200.",
             unavailable_reason=reason,
@@ -58,7 +61,7 @@ class IeeeXploreAdapter(SourceAdapter):
         params = {**params, "apikey": self.settings.api_key.get_secret_value(), "format": "json"}
         url = self.settings.base_url.rstrip("/") + "/api/v1/search/articles"
         try:
-            response = await self.client.get(url, params=params)
+            response = await self.client.get(url, params=params, follow_redirects=False)
         except httpx.TimeoutException as exc:
             raise ProviderTimeoutError("IEEE Xplore request timed out.") from exc
         if response.status_code != 200:
@@ -70,6 +73,61 @@ class IeeeXploreAdapter(SourceAdapter):
         if not isinstance(payload, dict):
             raise ProviderPayloadError("IEEE Xplore returned an unexpected payload.")
         return payload
+
+    def _validate_number(self, article_number: str) -> None:
+        if not re.fullmatch(r"[1-9][0-9]{0,11}", article_number):
+            raise ValueError("Supply one numeric IEEE article number.")
+        if not self.status.available:
+            raise ProviderConfigurationError("IEEE access is disabled or not approved.")
+        if self.settings.base_url.rstrip("/") != "https://ieeexploreapi.ieee.org":
+            raise ProviderConfigurationError("Article access requires the official IEEE HTTPS API.")
+
+    async def article_metadata(self, article_number: str) -> dict[str, str | None]:
+        self._validate_number(article_number)
+        payload = await self._request({"article_number": article_number, "max_records": 1})
+        articles = payload.get("articles")
+        if articles == [] or clean_int(payload.get("total_records")) == 0:
+            raise ProviderUnavailableError("No matching IEEE article.", status_code=404)
+        if not (
+            isinstance(articles, list) and len(articles) == 1 and isinstance(articles[0], dict)
+        ):
+            raise ProviderPayloadError("Expected exactly one IEEE metadata record.")
+        item = articles[0]
+        if str(item.get("article_number")) != article_number:
+            raise ProviderPayloadError("IEEE returned a different article.")
+        fields = {
+            "title": item.get("title") or item.get("article_title"),
+            "doi": item.get("doi"),
+            "access_type": item.get("accessType") or item.get("access_type") or "unknown",
+        }
+        for value in fields.values():
+            if value is not None and (
+                not isinstance(value, str) or self.settings.api_key.get_secret_value() in value
+            ):
+                raise ProviderPayloadError("Invalid IEEE article metadata.")
+        return fields
+
+    async def article_body(self, article_number: str, doi: str | None) -> str:
+        """Use only the documented key-only endpoint. Never request a billing token."""
+        self._validate_number(article_number)
+        key = self.settings.api_key.get_secret_value()
+        url = f"https://ieeexploreapi.ieee.org/api/v1/search/document/{article_number}/fulltext"
+        async with self.client.stream(
+            "GET", url, params={"apikey": key, "format": "xml"}, follow_redirects=False
+        ) as response:
+            if response.status_code != 200:
+                raise safe_http_error(self.name, response.status_code)
+            if "html" in response.headers.get("content-type", "").lower():
+                raise ProviderPayloadError("IEEE returned HTML instead of article XML.")
+            data = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=65536):
+                if len(data) + len(chunk) > MAX_ARTICLE_BYTES:
+                    raise ProviderPayloadError("IEEE XML exceeds the single-article limit.")
+                data.extend(chunk)
+        text = parse_body(bytes(data), article_number, doi)
+        if key in text:
+            raise ProviderPayloadError("Unexpected data in the IEEE response.")
+        return text
 
     async def count(self, query: str, *, filters: dict[str, Any] | None = None) -> int:
         params = self._search_params(query, filters=filters)

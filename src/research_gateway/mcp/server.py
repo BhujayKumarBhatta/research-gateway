@@ -11,6 +11,7 @@ from research_gateway.domain.models import ScreeningStatus
 from research_gateway.oauth.provider import SingleUserOAuthProvider
 from research_gateway.oauth.routes import install_approval_routes
 from research_gateway.runtime import GatewayRuntime
+from research_gateway.services.ieee import read_article
 
 READ_ONLY = ToolAnnotations(
     read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
@@ -583,6 +584,26 @@ def create_mcp_server(
         provider_query: str, limit: int = 10, offset: int = 0
     ) -> dict[str, Any]:
         return await _direct_search("ieee_xplore", provider_query, limit, offset, None, None)
+
+    @server.tool(
+        name="ieee_full_text",
+        description=(
+            "Verify one IEEE article using the key-only API. No purchases or local storage. "
+            "Set check_only=false for a page of untrusted article text. "
+            "Use next_offset for more and check that sha256 stays the same."
+        ),
+        annotations=REMOTE_READ,
+    )
+    async def ieee_full_text_tool(
+        article_number: str, check_only: bool = True, offset: int = 0, limit: int = 16000
+    ) -> dict[str, Any]:
+        return await read_article(
+            runtime.sources.get("ieee_xplore"),
+            article_number,
+            check_only=check_only,
+            offset=offset,
+            limit=limit,
+        )
 
     @server.tool(
         name="wos_search",

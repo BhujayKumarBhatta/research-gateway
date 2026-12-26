@@ -28,6 +28,8 @@ from research_gateway.operations.service import ServiceManager, ServiceStartErro
 from research_gateway.operations.storage import relocate_storage
 from research_gateway.operations.supervisor import SupervisorError, SystemdUserSupervisor
 from research_gateway.runtime import GatewayRuntime
+from research_gateway.services.ieee import read_article
+from research_gateway.sources.ieee_xplore import IeeeXploreAdapter
 from research_gateway.tunnel import NgrokTunnel
 
 app = typer.Typer(
@@ -39,6 +41,36 @@ acceptance_app = typer.Typer(help="Run deterministic and live release gates.")
 service_app = typer.Typer(help="Install, operate, and inspect the local background service.")
 app.add_typer(acceptance_app, name="acceptance")
 app.add_typer(service_app, name="service")
+
+
+@app.command("ieee-full-text")
+def ieee_full_text(
+    article_number: Annotated[str, typer.Argument(help="One IEEE Xplore article number.")],
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+    output: Annotated[
+        Path | None, typer.Option("--output", help="New private UTF-8 text file.")
+    ] = None,
+) -> None:
+    """Verify IEEE body access. Omit --output to discard the text after validation."""
+    settings = _load(config)
+
+    async def retrieve() -> dict:
+        source = IeeeXploreAdapter(settings.ieee_xplore)
+        try:
+            return await read_article(
+                source, article_number, check_only=output is None, local_copy=output
+            )
+        finally:
+            await source.aclose()
+
+    try:
+        result = asyncio.run(retrieve())
+    except (ValueError, OSError) as exc:
+        typer.echo("Invalid request or output path. Use a numeric ID and a new file.", err=True)
+        raise typer.Exit(2) from exc
+    typer.echo(json.dumps(result))
+    if result["status"] != "available":
+        raise typer.Exit(1)
 
 
 @app.command("init-config")
